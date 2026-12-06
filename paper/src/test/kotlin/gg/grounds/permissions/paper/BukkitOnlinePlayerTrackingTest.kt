@@ -12,6 +12,7 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.mockbukkit.mockbukkit.MockBukkit
+import org.mockbukkit.mockbukkit.entity.PlayerMock
 
 class BukkitOnlinePlayerTrackingTest {
     @AfterEach fun tearDown() = MockBukkit.unmock()
@@ -39,6 +40,27 @@ class BukkitOnlinePlayerTrackingTest {
         server.pluginManager.callEvent(PlayerQuitEvent(player, Component.empty()))
         assertFalse(player.uniqueId in platform.onlinePlayerIds())
         assertTrue(player.uniqueId in snapshot)
+    }
+
+    @Test
+    fun `late quit of equal UUID does not untrack replacement connection`() {
+        val server = MockBukkit.mock()
+        val plugin = MockBukkit.load(GroundsPermissionsPlugin::class.java)
+        val old = server.addPlayer()
+        val replacement = PlayerMock(server, old.name, old.uniqueId)
+        val platform = BukkitPaperPermissionPlatform(plugin)
+        platform.registerPlayerLogin { PermissionLoginResult(true, "") }
+        platform.registerQuit {}
+        server.pluginManager.callEvent(
+            PlayerLoginEvent(
+                replacement,
+                "localhost",
+                InetAddress.getLoopbackAddress(),
+                InetAddress.getLoopbackAddress(),
+            )
+        )
+        server.pluginManager.callEvent(PlayerQuitEvent(old, Component.empty()))
+        assertTrue(replacement.uniqueId in platform.onlinePlayerIds())
     }
 
     @Test

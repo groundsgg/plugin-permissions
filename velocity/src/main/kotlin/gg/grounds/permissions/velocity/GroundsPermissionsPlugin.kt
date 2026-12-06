@@ -14,6 +14,7 @@ import gg.grounds.BuildInfo
 import gg.grounds.i18n.Translations
 import gg.grounds.permissions.InMemoryPermissionSnapshots
 import gg.grounds.permissions.PermissionCheckScope
+import gg.grounds.permissions.PermissionRefreshSession
 import gg.grounds.permissions.PermissionSnapshotRefreshSweep
 import gg.grounds.permissions.Permissions
 import gg.grounds.permissions.SnapshotPermissions
@@ -87,6 +88,7 @@ internal constructor(
 
     private var manifestScheduler: ManifestRegistrationScheduler? = null
     private var commandMeta: CommandMeta? = null
+    private var refreshSweep: PermissionSnapshotRefreshSweep? = null
     private var refreshTask: ScheduledTask? = null
     private var roleLookupExecutor: java.util.concurrent.ExecutorService? = null
     private var permissions: Permissions? = null
@@ -140,12 +142,17 @@ internal constructor(
         val refreshSweep =
             PermissionSnapshotRefreshSweep(
                 snapshots = snapshots,
-                onlinePlayerIds = { proxy.allPlayers.map { it.uniqueId }.toSet() },
-                fetchSnapshot = { playerId ->
+                onlineSessions = {
+                    proxy.allPlayers.map { player ->
+                        PermissionRefreshSession(
+                            player.uniqueId,
+                            { proxy.getPlayer(player.uniqueId).orElse(null) === player },
+                        )
+                    }
+                },
+                fetch = { playerId ->
                     try {
-                        runtimeClient
-                            .fetchSnapshot(playerId, config.context)
-                            .also(listener::activateSnapshot)
+                        runtimeClient.fetchForRefresh(playerId, config.context)
                     } catch (exception: SnapshotUnavailableException) {
                         null
                     } catch (exception: RuntimeException) {
@@ -158,6 +165,9 @@ internal constructor(
                     }
                 },
             )
+        this.refreshSweep?.close()
+        this.refreshSweep = refreshSweep
+        refreshTask?.cancel()
         refreshTask =
             proxy.scheduler
                 .buildTask(
@@ -267,6 +277,8 @@ internal constructor(
 
     @Subscribe
     fun onShutdown(event: ProxyShutdownEvent) {
+        refreshSweep?.close()
+        refreshSweep = null
         snapshotInvalidationLifecycle.close()
         commandMeta?.let(proxy.commandManager::unregister)
         commandMeta = null

@@ -3,6 +3,7 @@ package gg.grounds.permissions.minestom
 import gg.grounds.modules.register
 import gg.grounds.permissions.InMemoryPermissionSnapshots
 import gg.grounds.permissions.PermissionCheckScope
+import gg.grounds.permissions.PermissionRefreshSession
 import gg.grounds.permissions.PermissionSnapshotRefreshSweep
 import gg.grounds.permissions.Permissions
 import gg.grounds.permissions.SnapshotPermissions
@@ -27,6 +28,8 @@ import java.util.concurrent.TimeUnit
 import net.minestom.server.MinecraftServer
 import net.minestom.server.event.Event
 import net.minestom.server.event.EventNode
+import net.minestom.server.network.ConnectionManager
+import net.minestom.server.network.ConnectionState
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 
@@ -49,6 +52,8 @@ internal fun interface MinestomPermissionSnapshotInvalidationStarter {
 }
 
 internal interface MinestomPermissionRuntimePlatform {
+    fun onlineSessions(): Collection<PermissionRefreshSession>
+
     fun onlinePlayerIds(): Set<UUID>
 
     fun addEventNode(node: EventNode<Event>)
@@ -88,6 +93,7 @@ internal constructor(
     private val logger: Logger = LoggerFactory.getLogger(GroundsPermissionsModule::class.java)
     private val snapshots = InMemoryPermissionSnapshots()
     private var manifestScheduler: ManifestRegistrationScheduler? = null
+    private var refreshSweep: PermissionSnapshotRefreshSweep? = null
     private var refreshExecutor: ScheduledExecutorService? = null
     private var prefetchExecutor: ExecutorService? = null
     private var prefetches: PermissionSnapshotPrefetches? = null
@@ -147,10 +153,10 @@ internal constructor(
         val refreshSweep =
             PermissionSnapshotRefreshSweep(
                 snapshots = snapshots,
-                onlinePlayerIds = runtimePlatform::onlinePlayerIds,
-                fetchSnapshot = { playerId ->
+                onlineSessions = runtimePlatform::onlineSessions,
+                fetch = { playerId ->
                     try {
-                        runtimeClient.fetchSnapshot(playerId, config.context)
+                        runtimeClient.fetchForRefresh(playerId, config.context)
                     } catch (exception: SnapshotUnavailableException) {
                         null
                     } catch (exception: RuntimeException) {
@@ -164,6 +170,7 @@ internal constructor(
                 },
                 clock = clock,
             )
+        this.refreshSweep = refreshSweep
         val refreshExecutor =
             Executors.newSingleThreadScheduledExecutor { runnable ->
                 Thread(runnable, "grounds-permissions-refresh").apply { isDaemon = true }
@@ -233,6 +240,8 @@ internal constructor(
     }
 
     override fun stop() {
+        refreshSweep?.close()
+        refreshSweep = null
         nameTags?.close()
         nameTags = null
         snapshotInvalidationLifecycle.close()
@@ -300,6 +309,9 @@ internal constructor(
             }
         private val DEFAULT_RUNTIME_PLATFORM =
             object : MinestomPermissionRuntimePlatform {
+                override fun onlineSessions(): Collection<PermissionRefreshSession> =
+                    onlinePermissionSessions(MinecraftServer.getConnectionManager())
+
                 override fun onlinePlayerIds(): Set<UUID> =
                     MinecraftServer.getConnectionManager().onlinePlayers.map { it.uuid }.toSet()
 
@@ -314,6 +326,25 @@ internal constructor(
                 override fun startNameTags(permissions: Permissions): MinestomRankNameTags =
                     MinestomRankNameTags(permissions)
             }
+    }
+}
+
+internal fun onlinePermissionSessions(manager: ConnectionManager): List<PermissionRefreshSession> {
+    val playing = manager.onlinePlayers
+    return playing.map { player ->
+        val connection = player.playerConnection
+        PermissionRefreshSession(
+            player.uuid,
+            {
+                connection.isOnline &&
+                    connection.clientState == ConnectionState.PLAY &&
+                    connection.serverState == ConnectionState.PLAY &&
+                    manager.getPlayer(connection) === player &&
+                    // The live roster changes before either protocol state changes on
+                    // reconfiguration.
+                    playing.any { it === player }
+            },
+        )
     }
 }
 
