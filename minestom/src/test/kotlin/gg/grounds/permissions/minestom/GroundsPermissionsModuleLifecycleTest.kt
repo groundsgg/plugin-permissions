@@ -13,8 +13,11 @@ import gg.grounds.permissions.invalidation.PermissionSnapshotInvalidationConfig
 import gg.grounds.runtime.GroundsServerContext
 import gg.grounds.runtime.PlayerPrefetch
 import gg.grounds.runtime.ServerType
+import java.net.InetSocketAddress
+import java.net.SocketAddress
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -25,6 +28,8 @@ import net.minestom.server.event.Event
 import net.minestom.server.event.EventNode
 import net.minestom.server.network.ConnectionManager
 import net.minestom.server.network.ConnectionState
+import net.minestom.server.network.packet.server.SendablePacket
+import net.minestom.server.network.player.GameProfile
 import net.minestom.server.network.player.PlayerConnection
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -35,6 +40,7 @@ import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.mockito.kotlin.any
+import org.mockito.kotlin.doAnswer
 import org.mockito.kotlin.doReturn
 import org.mockito.kotlin.eq
 import org.mockito.kotlin.mock
@@ -202,7 +208,7 @@ class GroundsPermissionsModuleLifecycleTest {
     }
 
     @Test
-    fun `real session adapter traverses roster once then checks exact playing connection by map lookup`() {
+    fun `session adapter checks connection identity and both protocol directions`() {
         if (MinecraftServer.process() == null) MinecraftServer.init()
         val manager = mock<ConnectionManager>()
         val player = mock<Player>()
@@ -228,6 +234,72 @@ class GroundsPermissionsModuleLifecycleTest {
         whenever(manager.getPlayer(connection)).thenReturn(null)
         assertFalse(session.isCurrent())
         verify(manager).onlinePlayers
+    }
+
+    @Test
+    fun `real manager revokes PLAY membership before remove or protocol state changes`() {
+        if (MinecraftServer.process() == null) MinecraftServer.init()
+        val manager = ConnectionManager()
+        val id = UUID.randomUUID()
+
+        fun join(): Player {
+            val connection =
+                object : PlayerConnection() {
+                    override fun sendPacket(packet: SendablePacket) {}
+
+                    override fun getRemoteAddress(): SocketAddress = InetSocketAddress(0)
+                }
+            connection.clientState = ConnectionState.PLAY
+            connection.serverState = ConnectionState.PLAY
+            val player = mock<Player>()
+            whenever(player.uuid).thenReturn(id)
+            whenever(player.playerConnection).thenReturn(connection)
+            whenever(player.isOnline).thenReturn(true)
+            whenever(player.UNSAFE_init()).thenReturn(CompletableFuture.completedFuture(null))
+            manager.setPlayerProvider { _, _ -> player }
+            Executors.newVirtualThreadPerTaskExecutor().use { login ->
+                login
+                    .submit<Player> { manager.createPlayer(connection, GameProfile(id, "fixture")) }
+                    .get(2, TimeUnit.SECONDS)
+            }
+            manager.transitionConfigToPlay(player)
+            manager.updateWaitingPlayers()
+            return player
+        }
+
+        val player = join()
+        val original = onlinePermissionSessions(manager).single()
+        assertTrue(original.isCurrent())
+        var checkedRemoval = false
+        doAnswer {
+                assertFalse(player in manager.onlinePlayers)
+                assertTrue(player in manager.configPlayers)
+                assertSame(player, manager.getPlayer(player.playerConnection))
+                assertEquals(ConnectionState.PLAY, player.playerConnection.clientState)
+                assertEquals(ConnectionState.PLAY, player.playerConnection.serverState)
+                assertFalse(
+                    original.isCurrent(),
+                    "player already left the authoritative PLAY roster",
+                )
+                checkedRemoval = true
+                null
+            }
+            .whenever(player)
+            .remove(false)
+        manager.transitionPlayToConfig(player)
+        manager.updateWaitingPlayers()
+        assertTrue(checkedRemoval)
+        assertTrue(onlinePermissionSessions(manager).isEmpty())
+
+        manager.transitionConfigToPlay(player)
+        manager.updateWaitingPlayers()
+        assertTrue(onlinePermissionSessions(manager).single().isCurrent())
+        val previous = onlinePermissionSessions(manager).single()
+        manager.removePlayer(player.playerConnection)
+        val replacement = join()
+        assertEquals(player.uuid, replacement.uuid)
+        assertFalse(previous.isCurrent())
+        assertTrue(onlinePermissionSessions(manager).single().isCurrent())
     }
 
     private fun fixture(

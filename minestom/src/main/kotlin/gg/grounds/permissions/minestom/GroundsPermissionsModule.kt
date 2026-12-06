@@ -329,8 +329,9 @@ internal constructor(
     }
 }
 
-internal fun onlinePermissionSessions(manager: ConnectionManager): List<PermissionRefreshSession> =
-    manager.onlinePlayers.map { player ->
+internal fun onlinePermissionSessions(manager: ConnectionManager): List<PermissionRefreshSession> {
+    val playing = manager.onlinePlayers
+    return playing.map { player ->
         val connection = player.playerConnection
         PermissionRefreshSession(
             player.uuid,
@@ -338,10 +339,14 @@ internal fun onlinePermissionSessions(manager: ConnectionManager): List<Permissi
                 connection.isOnline &&
                     connection.clientState == ConnectionState.PLAY &&
                     connection.serverState == ConnectionState.PLAY &&
-                    manager.getPlayer(connection) === player
+                    manager.getPlayer(connection) === player &&
+                    // The live roster changes before either protocol state changes on
+                    // reconfiguration.
+                    playing.any { it === player }
             },
         )
     }
+}
 
 data class MinestomPermissionsConfig(
     val service: PermissionServiceConfig,
