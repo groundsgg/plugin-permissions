@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.7.1](https://github.com/groundsgg/plugin-permissions/compare/v1.7.0...v1.7.1) (2026-12-06)
+
+
+### Performance Improvements
+
+* **permissions:** refresh snapshots with bounded independent progress ([3c2455d](https://github.com/groundsgg/plugin-permissions/commit/3c2455d5d5a1c503ac54dbf39ff9c02aaae9eaf6))
+
 ## [1.7.0](https://github.com/groundsgg/plugin-permissions/compare/v1.6.1...v1.7.0) (2026-11-28)
 
 
