@@ -1,7 +1,9 @@
 package gg.grounds.permissions.paper
 
+import gg.grounds.permissions.FetchedPermissionSnapshot
 import gg.grounds.permissions.InMemoryPermissionSnapshots
 import gg.grounds.permissions.PermissionCheckScope
+import gg.grounds.permissions.PermissionRefreshSession
 import gg.grounds.permissions.PermissionSnapshot
 import gg.grounds.permissions.PermissionSnapshotRefreshSweep
 import gg.grounds.permissions.Permissions
@@ -21,6 +23,7 @@ import gg.grounds.permissions.invalidation.PermissionSnapshotInvalidationCoordin
 import gg.grounds.permissions.invalidation.PermissionSnapshotInvalidationLifecycle
 import java.time.Clock
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -75,7 +78,9 @@ internal interface PaperPermissionPlatform {
 
     fun injectPermissions(player: PaperPermissionPlayer, permissions: Permissions)
 
-    fun refreshPermissions(playerId: UUID)
+    fun refreshPermissions(player: PaperPermissionPlayer)
+
+    fun isCurrent(player: PaperPermissionPlayer): Boolean
 
     fun retirePermissions(player: PaperPermissionPlayer)
 
@@ -114,12 +119,13 @@ internal constructor(
     private var quitRegistration: AutoCloseable? = null
     private var loginRegistration: AutoCloseable? = null
     private var loginRollbackRegistration: AutoCloseable? = null
+    private var refreshSweep: PermissionSnapshotRefreshSweep? = null
     private var refreshRegistration: AutoCloseable? = null
     private var manifestScheduler: ManifestRegistrationScheduler? = null
     private var pluginEnabledRegistration: AutoCloseable? = null
     private var published = false
     private var permissions: Permissions? = null
-    private val activeSessions = mutableMapOf<UUID, PaperPermissionPlayer>()
+    private val activeSessions = ConcurrentHashMap<UUID, PaperPermissionPlayer>()
 
     fun start() {
         stop()
@@ -139,12 +145,24 @@ internal constructor(
         val refreshSweep =
             PermissionSnapshotRefreshSweep(
                 snapshots = snapshots,
-                onlinePlayerIds = platform::onlinePlayerIds,
-                fetchSnapshot = { playerId -> fetchForRefresh(client, playerId, config.context) },
+                onlineSessions = {
+                    activeSessions.values.map { player ->
+                        PermissionRefreshSession(
+                            player.playerId,
+                            {
+                                activeSessions[player.playerId]?.session === player.session &&
+                                    platform.isCurrent(player)
+                            },
+                            { platform.refreshPermissions(player) },
+                        )
+                    }
+                },
+                runOnOwner = platform::runOnServerThread,
+                fetch = { playerId -> fetchForRefresh(client, playerId, config.context) },
                 clock = clock,
-                onSnapshotRefreshed = ::refreshCommandsOnServerThread,
             )
 
+        this.refreshSweep = refreshSweep
         platform.validateInjection()
         val scheduler = manifestSchedulerFactory(client)
         manifestScheduler = scheduler
@@ -192,9 +210,9 @@ internal constructor(
         client: PermissionRuntimeClient,
         playerId: UUID,
         context: PermissionSnapshotContext,
-    ): PermissionSnapshot? =
+    ): FetchedPermissionSnapshot? =
         try {
-            client.fetchSnapshot(playerId, context)
+            client.fetchForRefresh(playerId, context)
         } catch (_: SnapshotUnavailableException) {
             null
         } catch (exception: RuntimeException) {
@@ -203,6 +221,8 @@ internal constructor(
         }
 
     fun stop() {
+        refreshSweep?.close()
+        refreshSweep = null
         pluginEnabledRegistration.closeQuietly()
         pluginEnabledRegistration = null
         manifestScheduler.closeQuietly()
@@ -252,7 +272,16 @@ internal constructor(
     }
 
     private fun refreshCommandsOnServerThread(playerId: UUID) {
-        platform.runOnServerThread { platform.refreshPermissions(playerId) }
+        val player = activeSessions[playerId] ?: return
+        val expected = snapshots.get(playerId)
+        platform.runOnServerThread {
+            if (
+                platform.isCurrent(player) &&
+                    activeSessions[playerId]?.session === player.session &&
+                    snapshots.get(playerId) === expected
+            )
+                platform.refreshPermissions(player)
+        }
     }
 
     private fun rollbackLogin(player: PaperPermissionPlayer) = retireSession(player)

@@ -6,6 +6,7 @@ import com.velocitypowered.api.event.EventManager
 import com.velocitypowered.api.event.proxy.ProxyInitializeEvent
 import com.velocitypowered.api.event.proxy.ProxyShutdownEvent
 import com.velocitypowered.api.plugin.PluginManager
+import com.velocitypowered.api.proxy.Player
 import com.velocitypowered.api.proxy.ProxyServer
 import com.velocitypowered.api.scheduler.ScheduledTask
 import com.velocitypowered.api.scheduler.Scheduler
@@ -16,11 +17,15 @@ import gg.grounds.permissions.client.PermissionManifestRegistrationResult
 import gg.grounds.permissions.client.PermissionRuntimeClient
 import gg.grounds.permissions.client.PermissionSnapshotContext
 import gg.grounds.permissions.invalidation.PermissionSnapshotInvalidationConfig
+import java.time.Instant
+import java.util.Optional
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -107,6 +112,60 @@ class GroundsPermissionsPluginLifecycleTest {
         fixture.plugin.onShutdown(ProxyShutdownEvent())
     }
 
+    @Test
+    fun `held refresh neither delays healthy publication nor activates stale replacement policy`() {
+        val held = UUID(0, 1)
+        val healthy = UUID(0, 2)
+        val old: Player = mock { on { uniqueId } doReturn held }
+        val replacement: Player = mock { on { uniqueId } doReturn held }
+        val peer: Player = mock { on { uniqueId } doReturn healthy }
+        val current = AtomicReference(old)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        lateinit var store: InMemoryPermissionSnapshots
+        val fixture = fixture { _, snapshots, _, _, _, _ ->
+            store = snapshots
+            null
+        }
+        whenever(fixture.proxy.allPlayers).thenReturn(listOf(old, peer))
+        whenever(fixture.proxy.getPlayer(held)).thenAnswer { Optional.of(current.get()) }
+        whenever(fixture.proxy.getPlayer(healthy)).thenReturn(Optional.of(peer))
+        fixture.client.fetch = { id ->
+            if (id == held) {
+                entered.countDown()
+                release.await()
+            }
+            val now = Instant.now()
+            PermissionSnapshot(
+                id,
+                2,
+                now,
+                now.plusSeconds(60),
+                now.plusSeconds(120),
+                emptyList(),
+                emptyList(),
+                emptySet(),
+                emptyList(),
+            )
+        }
+        fixture.plugin.onInitialize(ProxyInitializeEvent())
+        val runner = Thread.startVirtualThread(fixture.refresh)
+        try {
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+            while (store.get(healthy) == null && System.nanoTime() < deadline) Thread.sleep(2)
+            assertEquals(2L, store.get(healthy)?.policyVersion)
+            current.set(replacement)
+            release.countDown()
+            runner.join(2000)
+            assertTrue(!runner.isAlive)
+            assertNull(store.get(held))
+        } finally {
+            release.countDown()
+            fixture.plugin.onShutdown(ProxyShutdownEvent())
+        }
+    }
+
     private fun fixture(
         starter:
             (
@@ -135,6 +194,7 @@ private class VelocityCompositionFixture(
     val client = VelocityCompositionClient()
     val proxy: ProxyServer = mock()
     val plugin: GroundsPermissionsPlugin
+    lateinit var refresh: Runnable
 
     init {
         val eventManager: EventManager = mock()
@@ -150,7 +210,10 @@ private class VelocityCompositionFixture(
         whenever(proxy.scheduler).thenReturn(scheduler)
         whenever(proxy.commandManager).thenReturn(commandManager)
         whenever(proxy.pluginManager).thenReturn(pluginManager)
-        whenever(scheduler.buildTask(any(), any<Runnable>())).thenReturn(taskBuilder)
+        whenever(scheduler.buildTask(any(), any<Runnable>())).thenAnswer {
+            refresh = it.getArgument(1)
+            taskBuilder
+        }
         whenever(taskBuilder.schedule()).thenReturn(scheduledTask)
         whenever(commandManager.metaBuilder("permissions")).thenReturn(commandBuilder)
         whenever(commandBuilder.build()).thenReturn(commandMeta)
@@ -186,10 +249,12 @@ private data class VelocityInvalidationCapture(
 )
 
 private class VelocityCompositionClient : PermissionRuntimeClient {
+    var fetch: (UUID) -> PermissionSnapshot = { error("Unexpected snapshot fetch") }
+
     override fun fetchSnapshot(
         playerId: UUID,
         context: PermissionSnapshotContext,
-    ): PermissionSnapshot = error("Snapshot fetch is not used during composition")
+    ): PermissionSnapshot = fetch(playerId)
 
     override fun registerManifest(
         manifest: PermissionManifest,

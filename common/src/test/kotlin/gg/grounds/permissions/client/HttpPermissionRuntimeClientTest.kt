@@ -2,32 +2,43 @@ package gg.grounds.permissions.client
 
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
+import gg.grounds.permissions.InMemoryPermissionSnapshots
 import gg.grounds.permissions.PermissionEffect
 import gg.grounds.permissions.PermissionGrant
 import gg.grounds.permissions.PermissionGrantSource
+import gg.grounds.permissions.PermissionRefreshSession
 import gg.grounds.permissions.PermissionScope
 import gg.grounds.permissions.PermissionSnapshot
+import gg.grounds.permissions.PermissionSnapshotRefreshSweep
 import gg.grounds.permissions.RoleMetadata
 import gg.grounds.permissions.catalog.PermissionManifest
 import gg.grounds.permissions.catalog.PermissionManifestEntry
 import gg.grounds.permissions.catalog.PermissionManifestScope
+import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.SocketException
 import java.net.URI
+import java.nio.file.Path
 import java.time.Clock
 import java.time.Duration
 import java.time.Instant
 import java.time.ZoneOffset
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertInstanceOf
 import org.junit.jupiter.api.Assertions.assertThrows
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import tools.jackson.databind.json.JsonMapper
@@ -263,6 +274,99 @@ class HttpPermissionRuntimeClientTest {
     }
 
     @Test
+    fun `four refresh sockets time out even after headers and a partial body`() {
+        val ids = (1L..8).map { UUID(0, it) }
+        val firstFour = CountDownLatch(4)
+        val active = AtomicInteger()
+        val peak = AtomicInteger()
+        val disconnected = AtomicInteger()
+        val failures = ConcurrentLinkedQueue<Throwable>()
+        ServerSocket(0, 16, InetAddress.getLoopbackAddress()).use { listener ->
+            listener.soTimeout = 5000
+            val serverThread =
+                Thread.startVirtualThread {
+                    try {
+                        Executors.newVirtualThreadPerTaskExecutor().use { handlers ->
+                            repeat(ids.size) {
+                                val socket = listener.accept()
+                                handlers.execute {
+                                    try {
+                                        socket.use {
+                                            it.soTimeout = 3200
+                                            val input = it.getInputStream().bufferedReader()
+                                            while (!input.readLine().isNullOrEmpty()) {}
+                                            peak.accumulateAndGet(active.incrementAndGet(), ::maxOf)
+                                            try {
+                                                it.getOutputStream().apply {
+                                                    write(
+                                                        "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n{"
+                                                            .toByteArray()
+                                                    )
+                                                    flush()
+                                                }
+                                                firstFour.countDown()
+                                                try {
+                                                    check(input.read() == -1)
+                                                } catch (_: SocketException) {
+                                                    // A reset also proves the transport has closed
+                                                    // this exchange.
+                                                }
+                                                disconnected.incrementAndGet()
+                                            } finally {
+                                                active.decrementAndGet()
+                                            }
+                                        }
+                                    } catch (failure: Throwable) {
+                                        failures.add(failure)
+                                    }
+                                }
+                            }
+                        }
+                    } catch (failure: Throwable) {
+                        failures.add(failure)
+                    }
+                }
+            val client =
+                HttpPermissionRuntimeClient(
+                    PermissionServiceConfig(
+                        URI("http://127.0.0.1:${listener.localPort}"),
+                        Path.of("unused"),
+                    ),
+                    tokenProvider = { "test" },
+                    requestTimeout = Duration.ofMillis(800),
+                )
+            val store = InMemoryPermissionSnapshots()
+            val sweep =
+                PermissionSnapshotRefreshSweep(
+                    snapshots = store,
+                    onlineSessions = { ids.map { PermissionRefreshSession(it, { true }) } },
+                    fetch = { id ->
+                        val error =
+                            assertThrows(SnapshotUnavailableException::class.java) {
+                                client.fetchForRefresh(id, PermissionSnapshotContext())
+                            }
+                        assertEquals(SnapshotFailureReason.UNAVAILABLE, error.reason)
+                        null
+                    },
+                )
+            val run = CompletableFuture.runAsync(sweep::run)
+            try {
+                assertTrue(firstFour.await(3, TimeUnit.SECONDS))
+                sweep.run()
+                run.get(7, TimeUnit.SECONDS)
+                serverThread.join(5000)
+                assertFalse(serverThread.isAlive)
+                assertEquals(emptyList<Throwable>(), failures.toList())
+                assertEquals(4, peak.get())
+                assertEquals(8, disconnected.get())
+                assertTrue(store.all().isEmpty())
+            } finally {
+                sweep.close()
+            }
+        }
+    }
+
+    @Test
     fun `maps a manifest registration with its source only in the encoded path`() {
         responder = { exchange ->
             respond(exchange, 204, headers = mapOf("X-Request-ID" to "server-request"))
@@ -394,6 +498,32 @@ class HttpPermissionRuntimeClientTest {
         }
     }
 
+    @Test
+    fun `only accepted refreshes can update or evict fallback and later login takes precedence`() {
+        val cache = SnapshotCache()
+        val original = expectedSnapshot().copy(policyVersion = 3)
+        cache.put(original, NOW)
+        val client = client(cache)
+        val context = PermissionSnapshotContext()
+        responder = { respond(it, 200, SNAPSHOT_JSON) }
+        val refresh = client.fetchForRefresh(playerId, context)
+        assertEquals(original, cache.valid(playerId, NOW))
+        refresh.accepted()
+        assertEquals(expectedSnapshot(), cache.valid(playerId, NOW))
+        val stale = client.fetchForRefresh(playerId, context)
+        responder = { respond(it, 404) }
+        val missing = client.fetchForRefresh(playerId, context)
+        assertEquals(null, missing.snapshot)
+        assertEquals(expectedSnapshot(), cache.valid(playerId, NOW))
+        val latest = expectedSnapshot().copy(policyVersion = 17)
+        cache.put(latest, NOW)
+        stale.accepted()
+        missing.accepted()
+        assertEquals(latest, cache.valid(playerId, NOW))
+        client.fetchForRefresh(playerId, context).accepted()
+        assertEquals(null, cache.valid(playerId, NOW))
+    }
+
     private fun client(
         cache: SnapshotCache = SnapshotCache(),
         requestTimeout: Duration = Duration.ofSeconds(2),
@@ -402,7 +532,7 @@ class HttpPermissionRuntimeClientTest {
             config =
                 PermissionServiceConfig(
                     serviceUri = URI("http://127.0.0.1:${server.address.port}/base"),
-                    tokenFile = java.nio.file.Path.of("/unused-in-test"),
+                    tokenFile = Path.of("/unused-in-test"),
                 ),
             tokenProvider = WorkloadTokenProvider { "projected-token" },
             cache = cache,

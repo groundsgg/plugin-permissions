@@ -48,12 +48,16 @@ internal class BukkitPaperPermissionPlatform(
         )
 
     private var servicePublished = false
-    private val onlinePlayerIds =
-        ConcurrentHashMap.newKeySet<UUID>().also { ids ->
-            ids += plugin.server.onlinePlayers.map { it.uniqueId }
-        }
+    private val onlinePlayers =
+        ConcurrentHashMap(plugin.server.onlinePlayers.associateBy { it.uniqueId })
 
-    override fun onlinePlayerIds(): Set<UUID> = onlinePlayerIds.toSet()
+    private fun untrack(player: Player) {
+        onlinePlayers.computeIfPresent(player.uniqueId) { _, current ->
+            current.takeUnless { it === player }
+        }
+    }
+
+    override fun onlinePlayerIds(): Set<UUID> = onlinePlayers.keys.toSet()
 
     override fun onlinePlayers(): Set<PaperPermissionPlayer> =
         plugin.server.onlinePlayers.mapTo(linkedSetOf(), ::BukkitPaperPermissionPlayer)
@@ -89,7 +93,7 @@ internal class BukkitPaperPermissionPlatform(
             object : Listener {
                 @EventHandler(priority = EventPriority.MONITOR)
                 fun onQuit(event: PlayerQuitEvent) {
-                    onlinePlayerIds.remove(event.player.uniqueId)
+                    untrack(event.player)
                     val player = BukkitPaperPermissionPlayer(event.player)
                     plugin.server.scheduler.runTaskLater(plugin, Runnable { handler(player) }, 1L)
                 }
@@ -112,7 +116,7 @@ internal class BukkitPaperPermissionPlatform(
                             Component.text(result.message),
                         )
                     } else {
-                        onlinePlayerIds.add(player.playerId)
+                        onlinePlayers[player.playerId] = event.player
                     }
                 }
             }
@@ -127,7 +131,7 @@ internal class BukkitPaperPermissionPlatform(
                 fun onLoginFinal(event: PlayerLoginEvent) {
                     if (event.result != PlayerLoginEvent.Result.ALLOWED) {
                         val player = BukkitPaperPermissionPlayer(event.player)
-                        onlinePlayerIds.remove(player.playerId)
+                        untrack(event.player)
                         handler(player)
                     }
                 }
@@ -165,8 +169,12 @@ internal class BukkitPaperPermissionPlatform(
         injector.inject(bukkitPlayer, GroundsPermissible(bukkitPlayer, plugin, permissions))
     }
 
-    override fun refreshPermissions(playerId: UUID) {
-        plugin.server.getPlayer(playerId)?.updateCommands()
+    override fun isCurrent(player: PaperPermissionPlayer): Boolean =
+        onlinePlayers[player.playerId] === player.session &&
+            plugin.server.getPlayer(player.playerId) === player.session
+
+    override fun refreshPermissions(player: PaperPermissionPlayer) {
+        player.requireBukkitPlayer().updateCommands()
     }
 
     override fun retirePermissions(player: PaperPermissionPlayer) {

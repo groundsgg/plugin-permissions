@@ -3,6 +3,7 @@ package gg.grounds.permissions.minestom
 import gg.grounds.modules.register
 import gg.grounds.permissions.InMemoryPermissionSnapshots
 import gg.grounds.permissions.PermissionCheckScope
+import gg.grounds.permissions.PermissionRefreshSession
 import gg.grounds.permissions.PermissionSnapshotRefreshSweep
 import gg.grounds.permissions.Permissions
 import gg.grounds.permissions.SnapshotPermissions
@@ -49,6 +50,8 @@ internal fun interface MinestomPermissionSnapshotInvalidationStarter {
 }
 
 internal interface MinestomPermissionRuntimePlatform {
+    fun onlineSessions(): Collection<PermissionRefreshSession>
+
     fun onlinePlayerIds(): Set<UUID>
 
     fun addEventNode(node: EventNode<Event>)
@@ -88,6 +91,7 @@ internal constructor(
     private val logger: Logger = LoggerFactory.getLogger(GroundsPermissionsModule::class.java)
     private val snapshots = InMemoryPermissionSnapshots()
     private var manifestScheduler: ManifestRegistrationScheduler? = null
+    private var refreshSweep: PermissionSnapshotRefreshSweep? = null
     private var refreshExecutor: ScheduledExecutorService? = null
     private var prefetchExecutor: ExecutorService? = null
     private var prefetches: PermissionSnapshotPrefetches? = null
@@ -147,10 +151,10 @@ internal constructor(
         val refreshSweep =
             PermissionSnapshotRefreshSweep(
                 snapshots = snapshots,
-                onlinePlayerIds = runtimePlatform::onlinePlayerIds,
-                fetchSnapshot = { playerId ->
+                onlineSessions = runtimePlatform::onlineSessions,
+                fetch = { playerId ->
                     try {
-                        runtimeClient.fetchSnapshot(playerId, config.context)
+                        runtimeClient.fetchForRefresh(playerId, config.context)
                     } catch (exception: SnapshotUnavailableException) {
                         null
                     } catch (exception: RuntimeException) {
@@ -164,6 +168,7 @@ internal constructor(
                 },
                 clock = clock,
             )
+        this.refreshSweep = refreshSweep
         val refreshExecutor =
             Executors.newSingleThreadScheduledExecutor { runnable ->
                 Thread(runnable, "grounds-permissions-refresh").apply { isDaemon = true }
@@ -233,6 +238,8 @@ internal constructor(
     }
 
     override fun stop() {
+        refreshSweep?.close()
+        refreshSweep = null
         nameTags?.close()
         nameTags = null
         snapshotInvalidationLifecycle.close()
@@ -300,6 +307,16 @@ internal constructor(
             }
         private val DEFAULT_RUNTIME_PLATFORM =
             object : MinestomPermissionRuntimePlatform {
+                override fun onlineSessions(): Collection<PermissionRefreshSession> {
+                    val manager = MinecraftServer.getConnectionManager()
+                    return manager.onlinePlayers.map { player ->
+                        PermissionRefreshSession(
+                            player.uuid,
+                            { manager.getOnlinePlayerByUuid(player.uuid) === player },
+                        )
+                    }
+                }
+
                 override fun onlinePlayerIds(): Set<UUID> =
                     MinecraftServer.getConnectionManager().onlinePlayers.map { it.uuid }.toSet()
 

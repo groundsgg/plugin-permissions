@@ -5,7 +5,7 @@ import java.time.Instant
 import java.util.Collections
 import java.util.LinkedHashSet
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.ConcurrentHashMap
 
 enum class PermissionDecision {
     ALLOW,
@@ -60,37 +60,51 @@ data class PermissionCheckScope(
 }
 
 class InMemoryPermissionSnapshots(initialSnapshots: Map<UUID, PermissionSnapshot> = emptyMap()) {
-    private val snapshots = AtomicReference(initialSnapshots.toImmutableSnapshots())
+    @Volatile private var snapshots = ConcurrentHashMap(initialSnapshots.toImmutableSnapshots())
 
-    fun get(playerId: UUID): PermissionSnapshot? = snapshots.get()[playerId]
+    fun get(playerId: UUID): PermissionSnapshot? = snapshots[playerId]
 
-    fun all(): Map<UUID, PermissionSnapshot> = snapshots.get()
+    @Synchronized
+    fun all(): Map<UUID, PermissionSnapshot> = Collections.unmodifiableMap(HashMap(snapshots))
 
     fun put(snapshot: PermissionSnapshot) {
-        snapshots.updateAndGet { existing ->
-            (existing + (snapshot.playerId to snapshot)).toImmutableSnapshots()
-        }
+        val frozen = snapshot.toImmutableSnapshot()
+        synchronized(this) { snapshots[snapshot.playerId] = frozen }
     }
 
+    /** Compare by identity so an equal policy from a newer login also wins. */
+    @Synchronized
+    internal fun replaceIfCurrent(
+        expected: PermissionSnapshot?,
+        frozen: PermissionSnapshot,
+    ): Boolean {
+        if (snapshots[frozen.playerId] !== expected) return false
+        snapshots[frozen.playerId] = frozen
+        return true
+    }
+
+    @Synchronized
+    internal fun removeIfCurrent(expected: PermissionSnapshot) {
+        if (snapshots[expected.playerId] === expected) snapshots.remove(expected.playerId)
+    }
+
+    @Synchronized
     fun replaceAll(replacementSnapshots: Map<UUID, PermissionSnapshot>) {
-        snapshots.set(replacementSnapshots.toImmutableSnapshots())
+        snapshots = ConcurrentHashMap(replacementSnapshots.toImmutableSnapshots())
     }
 
     /**
-     * Applies [refreshed] and drops every entry [isStale] accepts, atomically against the live map.
-     *
-     * A blind [replaceAll] would discard snapshots that a concurrent login wrote while the caller
-     * was computing its replacement, leaving that player with no snapshot at all.
+     * Publish the whole merge atomically while retaining immutable entries from concurrent logins.
      */
+    @Synchronized
     fun merge(
         refreshed: Map<UUID, PermissionSnapshot>,
         isStale: (UUID, PermissionSnapshot) -> Boolean,
     ) {
-        snapshots.updateAndGet { existing ->
-            (existing + refreshed)
-                .filterNot { (id, snapshot) -> isStale(id, snapshot) }
-                .toImmutableSnapshots()
-        }
+        val updated = ConcurrentHashMap(snapshots)
+        updated.putAll(refreshed.toImmutableSnapshots())
+        updated.entries.removeIf { (id, value) -> isStale(id, value) }
+        snapshots = updated
     }
 }
 
@@ -222,10 +236,10 @@ private data class PermissionCandidate(
 private fun Map<UUID, PermissionSnapshot>.toImmutableSnapshots(): Map<UUID, PermissionSnapshot> =
     Collections.unmodifiableMap(mapValues { (_, snapshot) -> snapshot.toImmutableSnapshot() })
 
-private fun PermissionSnapshot.toImmutableSnapshot(): PermissionSnapshot =
+internal fun PermissionSnapshot.toImmutableSnapshot(): PermissionSnapshot =
     copy(
-        allowPatterns = allowPatterns.toImmutableList(),
-        denyPatterns = denyPatterns.toImmutableList(),
+        allowPatterns = allowPatterns.freezeGrants(),
+        denyPatterns = denyPatterns.freezeGrants(),
         roleKeys = roleKeys.toImmutableSet(),
         roleMetadata = roleMetadata.toImmutableList(),
     )
@@ -234,3 +248,15 @@ private fun <T> Collection<T>.toImmutableList(): List<T> = Collections.unmodifia
 
 private fun <T> Collection<T>.toImmutableSet(): Set<T> =
     Collections.unmodifiableSet(toCollection(LinkedHashSet()))
+
+private fun List<PermissionGrant>.freezeGrants(): List<PermissionGrant> =
+    Collections.unmodifiableList(
+        map { grant ->
+            val origin = grant.origin
+            if (origin == null) grant
+            else
+                grant.copy(
+                    origin = origin.copy(inheritedPath = origin.inheritedPath.toImmutableList())
+                )
+        }
+    )

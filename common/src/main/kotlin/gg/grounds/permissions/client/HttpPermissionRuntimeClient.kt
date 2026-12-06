@@ -1,5 +1,6 @@
 package gg.grounds.permissions.client
 
+import gg.grounds.permissions.FetchedPermissionSnapshot
 import gg.grounds.permissions.PermissionSnapshot
 import gg.grounds.permissions.catalog.PermissionManifest
 import java.io.IOException
@@ -8,10 +9,14 @@ import java.net.URLEncoder
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
+import java.net.http.HttpTimeoutException
 import java.nio.charset.StandardCharsets
 import java.time.Clock
 import java.time.Duration
 import java.util.UUID
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import tools.jackson.databind.DeserializationFeature
 import tools.jackson.databind.ObjectMapper
 import tools.jackson.databind.json.JsonMapper
@@ -36,6 +41,28 @@ class HttpPermissionRuntimeClient(
         return fetch(playerId, context, useCache = true)
     }
 
+    override fun fetchForRefresh(
+        playerId: UUID,
+        context: PermissionSnapshotContext,
+    ): FetchedPermissionSnapshot {
+        val expected = cache.current(playerId)
+        val snapshot =
+            try {
+                fetch(playerId, context, useCache = false)
+            } catch (failure: SnapshotUnavailableException) {
+                if (failure.reason == SnapshotFailureReason.NOT_FOUND) {
+                    return FetchedPermissionSnapshot(null) {
+                        cache.removeIfCurrent(playerId, expected)
+                    }
+                }
+                throw failure
+            }
+        // A discarded response must never become authorization fallback for a later connection.
+        return FetchedPermissionSnapshot(snapshot) {
+            cache.acceptRefresh(expected, snapshot, clock.instant())
+        }
+    }
+
     /** Display lookups must never populate, read, or invalidate authorization fallback. */
     fun fetchDisplaySnapshot(
         playerId: UUID,
@@ -58,7 +85,7 @@ class HttpPermissionRuntimeClient(
                 .build()
         val response =
             try {
-                httpClient.send(request, HttpResponse.BodyHandlers.ofString())
+                sendSnapshotRequest(request)
             } catch (exception: IOException) {
                 return fallbackOrThrow(
                     playerId = playerId,
@@ -123,6 +150,21 @@ class HttpPermissionRuntimeClient(
                     response.statusCode(),
                     responseRequestId,
                 )
+        }
+    }
+
+    private fun sendSnapshotRequest(request: HttpRequest): HttpResponse<String> {
+        val exchange = httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofString())
+        return try {
+            exchange.get(requestTimeout.toNanos(), TimeUnit.NANOSECONDS)
+        } catch (_: TimeoutException) {
+            exchange.cancel(true)
+            throw HttpTimeoutException("Snapshot response deadline exceeded")
+        } catch (e: InterruptedException) {
+            exchange.cancel(true)
+            throw e
+        } catch (e: ExecutionException) {
+            throw IOException("Snapshot request failed", e.cause)
         }
     }
 

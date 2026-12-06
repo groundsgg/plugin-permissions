@@ -17,9 +17,13 @@ import gg.grounds.permissions.client.RegistrationDelayScheduler
 import gg.grounds.permissions.client.ScheduledRegistration
 import gg.grounds.permissions.client.SnapshotFailureReason
 import gg.grounds.permissions.client.SnapshotUnavailableException
+import java.nio.file.Path
 import java.time.Duration
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
@@ -30,7 +34,7 @@ import org.junit.jupiter.api.Test
 import org.slf4j.helpers.NOPLogger
 
 class PaperPermissionsRuntimeTest {
-    @org.junit.jupiter.api.io.TempDir lateinit var manifestDirectory: java.nio.file.Path
+    @org.junit.jupiter.api.io.TempDir lateinit var manifestDirectory: Path
 
     @Test
     fun `registers loaded and late plugins once and closes discovery on stop`() {
@@ -186,6 +190,59 @@ class PaperPermissionsRuntimeTest {
         assertEquals(fresh, runtime.snapshotForTest(id))
         assertEquals(listOf(player), platform.injected)
         assertEquals(listOf(id), platform.refreshed)
+    }
+
+    @Test
+    fun `held refresh cannot update replacement session while healthy player receives commands`() {
+        val held = TestPermissionPlayer(UUID(0, 1))
+        val healthy = TestPermissionPlayer(UUID(0, 2))
+        val waiting = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val queued = LinkedBlockingQueue<() -> Unit>()
+        val platform = RecordingPlatform(setOf(held.playerId, healthy.playerId))
+        var refreshing = false
+        val runtime =
+            runtime(
+                platform,
+                environment(),
+                Client { id ->
+                    if (!refreshing) snapshot(id, refreshAfter = NOW)
+                    else {
+                        if (id == held.playerId) {
+                            waiting.countDown()
+                            release.await()
+                        }
+                        snapshot(id, 2)
+                    }
+                },
+            )
+        runtime.start()
+        listOf(held, healthy).forEach {
+            requireNotNull(platform.preLogin)(it.playerId)
+            requireNotNull(platform.login)(it)
+        }
+        refreshing = true
+        platform.owner = { queued.add(it) }
+        val runner = Thread.startVirtualThread(requireNotNull(platform.refresh))
+        try {
+            assertTrue(waiting.await(2, TimeUnit.SECONDS))
+            requireNotNull(queued.poll(2, TimeUnit.SECONDS)).invoke()
+            assertEquals(2L, runtime.snapshotForTest(healthy.playerId)?.policyVersion)
+            assertEquals(listOf(healthy.playerId), platform.refreshed)
+            release.countDown()
+            val oldCallback = requireNotNull(queued.poll(2, TimeUnit.SECONDS))
+            val replacement = TestPermissionPlayer(held.playerId)
+            requireNotNull(platform.login)(replacement)
+            oldCallback()
+            runner.join(2000)
+            assertFalse(runner.isAlive)
+            assertEquals(1L, runtime.snapshotForTest(held.playerId)?.policyVersion)
+            assertEquals(listOf(healthy.playerId), platform.refreshed)
+        } finally {
+            release.countDown()
+            platform.owner = { it() }
+            runtime.stop()
+        }
     }
 
     @Test
@@ -495,8 +552,11 @@ private class RecordingPlatform(
         injected += player
     }
 
-    override fun refreshPermissions(playerId: UUID) {
-        refreshed += playerId
+    override fun isCurrent(player: PaperPermissionPlayer) =
+        injected.lastOrNull { it.playerId == player.playerId } === player
+
+    override fun refreshPermissions(player: PaperPermissionPlayer) {
+        refreshed += player.playerId
     }
 
     override fun retirePermissions(player: PaperPermissionPlayer) {
@@ -509,7 +569,9 @@ private class RecordingPlatform(
         restoreFailure?.let { throw it }
     }
 
-    override fun runOnServerThread(task: () -> Unit) = task()
+    var owner: ((() -> Unit) -> Unit) = { it() }
+
+    override fun runOnServerThread(task: () -> Unit) = owner(task)
 }
 
 private class Closeable : AutoCloseable {

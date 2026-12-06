@@ -3,6 +3,7 @@ package gg.grounds.permissions.minestom
 import gg.grounds.modules.ServiceRegistry
 import gg.grounds.modules.qualifiedServiceKey
 import gg.grounds.permissions.InMemoryPermissionSnapshots
+import gg.grounds.permissions.PermissionRefreshSession
 import gg.grounds.permissions.PermissionSnapshot
 import gg.grounds.permissions.catalog.PermissionManifest
 import gg.grounds.permissions.client.PermissionManifestRegistrationResult
@@ -12,14 +13,17 @@ import gg.grounds.permissions.invalidation.PermissionSnapshotInvalidationConfig
 import gg.grounds.runtime.GroundsServerContext
 import gg.grounds.runtime.PlayerPrefetch
 import gg.grounds.runtime.ServerType
+import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import net.minestom.server.event.Event
 import net.minestom.server.event.EventNode
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -131,6 +135,65 @@ class GroundsPermissionsModuleLifecycleTest {
         fixture.module.stop()
     }
 
+    @Test
+    fun `periodic refresh publishes healthy player and rejects disconnected session while fetch is held`() {
+        val held = UUID(0, 1)
+        val healthy = UUID(0, 2)
+        val current = AtomicBoolean(true)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val fetched = CountDownLatch(1)
+        val published = CountDownLatch(1)
+        lateinit var store: InMemoryPermissionSnapshots
+        val fixture = fixture { _, snapshots, _, _, _, _ ->
+            store = snapshots
+            null
+        }
+        fixture.intervalSeconds = 1
+        fixture.runtimePlatform.sessions =
+            listOf(
+                PermissionRefreshSession(
+                    held,
+                    {
+                        fetched.countDown()
+                        current.get()
+                    },
+                ),
+                PermissionRefreshSession(healthy, { true }, published::countDown),
+            )
+        fixture.client.fetch = { id ->
+            if (id == held) {
+                entered.countDown()
+                release.await()
+            }
+            val now = Instant.now()
+            PermissionSnapshot(
+                id,
+                2,
+                now,
+                now.plusSeconds(60),
+                now.plusSeconds(120),
+                emptyList(),
+                emptyList(),
+                emptySet(),
+                emptyList(),
+            )
+        }
+        fixture.module.install(fixture.context)
+        try {
+            assertTrue(entered.await(3, TimeUnit.SECONDS))
+            assertTrue(published.await(2, TimeUnit.SECONDS))
+            assertEquals(2L, store.get(healthy)?.policyVersion)
+            current.set(false)
+            release.countDown()
+            assertTrue(fetched.await(2, TimeUnit.SECONDS))
+            assertNull(store.get(held))
+        } finally {
+            release.countDown()
+            fixture.module.stop()
+        }
+    }
+
     private fun fixture(
         starter:
             (
@@ -155,6 +218,7 @@ private class MinestomCompositionFixture(
             (UUID) -> Unit,
         ) -> AutoCloseable?
 ) {
+    var intervalSeconds = 3600
     val client = MinestomCompositionClient()
     val runtimePlatform = RecordingMinestomRuntimePlatform()
     val services: ServiceRegistry = mock()
@@ -178,7 +242,7 @@ private class MinestomCompositionFixture(
             "PERMISSIONS_TOKEN_FILE" to "/var/run/secrets/grounds/permissions-token",
             "GROUNDS_PERMISSION_SERVER_TYPE" to "lobby",
             "GROUNDS_PERMISSION_SERVER_ID" to "lobby-1",
-            "PERMISSIONS_REFRESH_INTERVAL_SECONDS" to "3600",
+            "PERMISSIONS_REFRESH_INTERVAL_SECONDS" to intervalSeconds.toString(),
             "NATS_URL" to "nats://nats.nats.svc.cluster.local:4222",
         )
 }
@@ -192,10 +256,12 @@ private data class MinestomInvalidationCapture(
 )
 
 private class MinestomCompositionClient : PermissionRuntimeClient {
+    var fetch: (UUID) -> PermissionSnapshot = { error("Unexpected snapshot fetch") }
+
     override fun fetchSnapshot(
         playerId: UUID,
         context: PermissionSnapshotContext,
-    ): PermissionSnapshot = error("Snapshot fetch is not used during composition")
+    ): PermissionSnapshot = fetch(playerId)
 
     override fun registerManifest(
         manifest: PermissionManifest,
@@ -206,6 +272,10 @@ private class MinestomCompositionClient : PermissionRuntimeClient {
 
 private class RecordingMinestomRuntimePlatform : MinestomPermissionRuntimePlatform {
     val eventNodes = mutableSetOf<EventNode<Event>>()
+
+    var sessions = emptyList<PermissionRefreshSession>()
+
+    override fun onlineSessions() = sessions
 
     override fun onlinePlayerIds(): Set<UUID> = emptySet()
 

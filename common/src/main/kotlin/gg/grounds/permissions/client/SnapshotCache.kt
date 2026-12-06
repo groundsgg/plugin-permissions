@@ -24,6 +24,27 @@ class SnapshotCache {
         expirations.add(Expiration(snapshot.playerId, cached.expiresAt))
     }
 
+    internal fun current(playerId: UUID): PermissionSnapshot? = snapshots[playerId]
+
+    internal fun acceptRefresh(
+        expected: PermissionSnapshot?,
+        snapshot: PermissionSnapshot,
+        now: Instant,
+    ) {
+        if (!snapshot.expiresAt.isAfter(now)) return
+        val cached = snapshot.cacheCopy()
+        val retained =
+            snapshots.compute(snapshot.playerId) { _, latest ->
+                if (latest === expected) cached else latest
+            }
+        if (retained === cached) expirations.add(Expiration(snapshot.playerId, cached.expiresAt))
+        evictExpired(now)
+    }
+
+    internal fun removeIfCurrent(playerId: UUID, expected: PermissionSnapshot?) {
+        snapshots.computeIfPresent(playerId) { _, latest -> latest.takeUnless { it === expected } }
+    }
+
     fun valid(playerId: UUID, now: Instant): PermissionSnapshot? {
         evictExpired(now)
         val snapshot = snapshots[playerId] ?: return null
