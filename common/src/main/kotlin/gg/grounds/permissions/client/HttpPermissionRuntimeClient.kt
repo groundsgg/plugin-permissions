@@ -45,21 +45,19 @@ class HttpPermissionRuntimeClient(
         playerId: UUID,
         context: PermissionSnapshotContext,
     ): FetchedPermissionSnapshot {
-        val expected = cache.current(playerId)
-        val snapshot =
-            try {
-                fetch(playerId, context, useCache = false)
-            } catch (failure: SnapshotUnavailableException) {
-                if (failure.reason == SnapshotFailureReason.NOT_FOUND) {
-                    return FetchedPermissionSnapshot(null) {
-                        cache.removeIfCurrent(playerId, expected)
-                    }
+        val refresh = cache.beginRefresh(playerId)
+        try {
+            val snapshot =
+                try {
+                    fetch(playerId, context, useCache = false)
+                } catch (failure: SnapshotUnavailableException) {
+                    if (failure.reason != SnapshotFailureReason.NOT_FOUND) throw failure
+                    null
                 }
-                throw failure
-            }
-        // A discarded response must never become authorization fallback for a later connection.
-        return FetchedPermissionSnapshot(snapshot) {
-            cache.acceptRefresh(expected, snapshot, clock.instant())
+            return refresh.prepare(snapshot, clock)
+        } catch (failure: Throwable) {
+            refresh.close()
+            throw failure
         }
     }
 

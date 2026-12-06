@@ -524,6 +524,100 @@ class HttpPermissionRuntimeClientTest {
         assertEquals(null, cache.valid(playerId, NOW))
     }
 
+    @Test
+    fun `newer missing player prevents a pending response from seeding an empty login fallback`() {
+        val cache = SnapshotCache()
+        val client = client(cache)
+        val context = PermissionSnapshotContext()
+        for (missingArrivesFirst in listOf(false, true)) {
+            responder = { respond(it, 200, SNAPSHOT_JSON) }
+            val pending = client.fetchForRefresh(playerId, context)
+            if (!missingArrivesFirst) pending.accepted()
+            responder = { respond(it, 404) }
+            assertThrows(SnapshotUnavailableException::class.java) {
+                client.fetchSnapshot(playerId, context)
+            }
+            if (missingArrivesFirst) pending.accepted()
+            responder = { respond(it, 503) }
+            assertThrows(SnapshotUnavailableException::class.java) {
+                client.fetchSnapshot(playerId, context)
+            }
+        }
+    }
+
+    @Test
+    fun `late HTTP success after login 404 updates neither active policy nor fallback`() {
+        val cache = SnapshotCache()
+        val client = client(cache)
+        val context = PermissionSnapshotContext()
+        val pending = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val calls = AtomicInteger()
+        responder = { exchange ->
+            when (calls.incrementAndGet()) {
+                1 -> {
+                    pending.countDown()
+                    release.await()
+                    respond(exchange, 200, SNAPSHOT_JSON)
+                }
+                2 -> respond(exchange, 404)
+                else -> respond(exchange, 503)
+            }
+        }
+        val store = InMemoryPermissionSnapshots()
+        PermissionSnapshotRefreshSweep(
+                snapshots = store,
+                onlineSessions = { listOf(PermissionRefreshSession(playerId, { true })) },
+                fetch = { client.fetchForRefresh(it, context) },
+                clock = TEST_CLOCK,
+            )
+            .use { sweep ->
+                val running = CompletableFuture.runAsync(sweep::run)
+                try {
+                    assertTrue(pending.await(2, TimeUnit.SECONDS))
+                    assertThrows(SnapshotUnavailableException::class.java) {
+                        client.fetchSnapshot(playerId, context)
+                    }
+                } finally {
+                    release.countDown()
+                }
+                running.get(2, TimeUnit.SECONDS)
+            }
+        assertEquals(null, store.get(playerId))
+        assertThrows(SnapshotUnavailableException::class.java) {
+            client.fetchSnapshot(playerId, context)
+        }
+    }
+
+    @Test
+    fun `older missing refresh after a successful login preserves the newer fallback`() {
+        val client = client()
+        val context = PermissionSnapshotContext()
+        val pending = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val calls = AtomicInteger()
+        responder = { exchange ->
+            when (calls.incrementAndGet()) {
+                1 -> {
+                    pending.countDown()
+                    release.await()
+                    respond(exchange, 404)
+                }
+                2 -> respond(exchange, 200, SNAPSHOT_JSON)
+                else -> respond(exchange, 503)
+            }
+        }
+        val refresh = CompletableFuture.supplyAsync { client.fetchForRefresh(playerId, context) }
+        try {
+            assertTrue(pending.await(2, TimeUnit.SECONDS))
+            assertEquals(expectedSnapshot(), client.fetchSnapshot(playerId, context))
+        } finally {
+            release.countDown()
+        }
+        refresh.get(2, TimeUnit.SECONDS).use { it.accepted() }
+        assertEquals(expectedSnapshot(), client.fetchSnapshot(playerId, context))
+    }
+
     private fun client(
         cache: SnapshotCache = SnapshotCache(),
         requestTimeout: Duration = Duration.ofSeconds(2),

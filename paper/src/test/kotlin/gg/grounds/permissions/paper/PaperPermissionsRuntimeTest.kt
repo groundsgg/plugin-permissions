@@ -1,5 +1,6 @@
 package gg.grounds.permissions.paper
 
+import gg.grounds.permissions.FetchedPermissionSnapshot
 import gg.grounds.permissions.InMemoryPermissionSnapshots
 import gg.grounds.permissions.PermissionEffect
 import gg.grounds.permissions.PermissionGrant
@@ -18,12 +19,16 @@ import gg.grounds.permissions.client.ScheduledRegistration
 import gg.grounds.permissions.client.SnapshotFailureReason
 import gg.grounds.permissions.client.SnapshotUnavailableException
 import java.nio.file.Path
+import java.time.Clock
 import java.time.Duration
 import java.time.Instant
+import java.time.ZoneOffset
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
@@ -190,6 +195,37 @@ class PaperPermissionsRuntimeTest {
         assertEquals(fresh, runtime.snapshotForTest(id))
         assertEquals(listOf(player), platform.injected)
         assertEquals(listOf(id), platform.refreshed)
+    }
+
+    @Test
+    fun `first four command update failures preserve all twelve published snapshots and fallbacks`() {
+        val players = (1L..12L).map { TestPermissionPlayer(UUID(0, it)) }
+        val count = AtomicInteger()
+        val accepted = ConcurrentHashMap.newKeySet<UUID>()
+        val platform = RecordingPlatform(players.map { it.playerId }.toSet())
+        platform.commandUpdate = {
+            if (count.incrementAndGet() <= 4) error("test command update failed")
+        }
+        var refreshing = false
+        val client = Client { id ->
+            if (refreshing) snapshot(id, 2) else snapshot(id, refreshAfter = NOW)
+        }
+        client.accepted = { accepted.add(it) }
+        val runtime = runtime(platform, environment(), client)
+        runtime.start()
+        players.forEach {
+            requireNotNull(platform.preLogin)(it.playerId)
+            requireNotNull(platform.login)(it)
+        }
+        refreshing = true
+        try {
+            requireNotNull(platform.refresh).invoke()
+            assertEquals(12, count.get())
+            assertEquals(players.map { it.playerId }.toSet(), accepted)
+            assertTrue(players.all { runtime.snapshotForTest(it.playerId)?.policyVersion == 2L })
+        } finally {
+            runtime.stop()
+        }
     }
 
     @Test
@@ -434,7 +470,7 @@ class PaperPermissionsRuntimeTest {
             PaperPermissionInvalidationStarter(invalidationStarter),
             platform,
             NOPLogger.NOP_LOGGER,
-            java.time.Clock.fixed(NOW, java.time.ZoneOffset.UTC),
+            Clock.fixed(NOW, ZoneOffset.UTC),
             manifestSchedulerFactory = { runtimeClient ->
                 if (manifestQueue == null) ManifestRegistrationScheduler(runtimeClient)
                 else ManifestRegistrationScheduler(runtimeClient, manifestQueue)
@@ -555,8 +591,10 @@ private class RecordingPlatform(
     override fun isCurrent(player: PaperPermissionPlayer) =
         injected.lastOrNull { it.playerId == player.playerId } === player
 
+    var commandUpdate: (UUID) -> Unit = { refreshed += it }
+
     override fun refreshPermissions(player: PaperPermissionPlayer) {
-        refreshed += player.playerId
+        commandUpdate(player.playerId)
     }
 
     override fun retirePermissions(player: PaperPermissionPlayer) {
@@ -583,6 +621,11 @@ private class Closeable : AutoCloseable {
 }
 
 private class Client(private val fetch: (UUID) -> PermissionSnapshot) : PermissionRuntimeClient {
+    var accepted: (UUID) -> Unit = {}
+
+    override fun fetchForRefresh(playerId: UUID, context: PermissionSnapshotContext) =
+        FetchedPermissionSnapshot(fetch(playerId)) { accepted(playerId) }
+
     val manifestSources = mutableListOf<String>()
 
     override fun fetchSnapshot(playerId: UUID, context: PermissionSnapshotContext) = fetch(playerId)

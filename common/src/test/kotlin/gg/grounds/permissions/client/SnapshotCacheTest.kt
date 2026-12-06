@@ -3,7 +3,9 @@ package gg.grounds.permissions.client
 import gg.grounds.permissions.PermissionGrant
 import gg.grounds.permissions.PermissionSnapshot
 import gg.grounds.permissions.RoleMetadata
+import java.time.Clock
 import java.time.Instant
+import java.time.ZoneOffset
 import java.util.UUID
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNull
@@ -48,6 +50,34 @@ class SnapshotCacheTest {
             listOf(RoleMetadata(key = "member", name = "Member")),
             cache.valid(playerId, now)?.roleMetadata,
         )
+    }
+
+    @Test
+    fun `definitive empty removal fences old publication and releases all refresh identities`() {
+        val cache = SnapshotCache()
+        val clock = Clock.fixed(now, ZoneOffset.UTC)
+        val old = cache.beginRefresh(playerId)
+        cache.remove(playerId)
+        old.prepare(snapshot(), clock).use {
+            assertEquals(false, it.publishIfCurrent { error("Earlier response became active") })
+        }
+        val newer = cache.beginRefresh(playerId)
+        val superseded = newer.prepare(null, clock)
+        val latest = cache.beginRefresh(playerId)
+        superseded.close()
+        latest.prepare(snapshot(), clock).use { it.accepted() }
+        assertEquals(snapshot(), cache.valid(playerId, now))
+        repeat(128) {
+            val id = UUID(0, it.toLong())
+            cache.beginRefresh(id).prepare(null, clock).use { pending ->
+                assertEquals(false, pending.publishIfCurrent { false })
+            }
+            cache.beginRefresh(id).close()
+            cache.remove(id)
+        }
+        val field =
+            SnapshotCache::class.java.getDeclaredField("refreshes").apply { isAccessible = true }
+        assertEquals(emptyMap<UUID, Any>(), field.get(cache))
     }
 
     private fun snapshot(expiresAt: Instant = now.plusSeconds(300)): PermissionSnapshot =

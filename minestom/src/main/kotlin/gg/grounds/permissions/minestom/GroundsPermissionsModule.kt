@@ -28,6 +28,8 @@ import java.util.concurrent.TimeUnit
 import net.minestom.server.MinecraftServer
 import net.minestom.server.event.Event
 import net.minestom.server.event.EventNode
+import net.minestom.server.network.ConnectionManager
+import net.minestom.server.network.ConnectionState
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 
@@ -307,15 +309,8 @@ internal constructor(
             }
         private val DEFAULT_RUNTIME_PLATFORM =
             object : MinestomPermissionRuntimePlatform {
-                override fun onlineSessions(): Collection<PermissionRefreshSession> {
-                    val manager = MinecraftServer.getConnectionManager()
-                    return manager.onlinePlayers.map { player ->
-                        PermissionRefreshSession(
-                            player.uuid,
-                            { manager.getOnlinePlayerByUuid(player.uuid) === player },
-                        )
-                    }
-                }
+                override fun onlineSessions(): Collection<PermissionRefreshSession> =
+                    onlinePermissionSessions(MinecraftServer.getConnectionManager())
 
                 override fun onlinePlayerIds(): Set<UUID> =
                     MinecraftServer.getConnectionManager().onlinePlayers.map { it.uuid }.toSet()
@@ -333,6 +328,20 @@ internal constructor(
             }
     }
 }
+
+internal fun onlinePermissionSessions(manager: ConnectionManager): List<PermissionRefreshSession> =
+    manager.onlinePlayers.map { player ->
+        val connection = player.playerConnection
+        PermissionRefreshSession(
+            player.uuid,
+            {
+                connection.isOnline &&
+                    connection.clientState == ConnectionState.PLAY &&
+                    connection.serverState == ConnectionState.PLAY &&
+                    manager.getPlayer(connection) === player
+            },
+        )
+    }
 
 data class MinestomPermissionsConfig(
     val service: PermissionServiceConfig,

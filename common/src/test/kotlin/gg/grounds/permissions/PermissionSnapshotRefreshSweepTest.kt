@@ -8,6 +8,7 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
@@ -263,6 +264,38 @@ class PermissionSnapshotRefreshSweepTest {
         } finally {
             sweep.close()
         }
+    }
+
+    @Test
+    fun completedOwnerActionCannotWriteFallbackAfterClose() {
+        val cacheWritesAfterClose = AtomicInteger()
+        val writes = AtomicInteger()
+        val closed = AtomicBoolean()
+        lateinit var refresh: PermissionSnapshotRefreshSweep
+        refresh =
+            PermissionSnapshotRefreshSweep(
+                snapshots = InMemoryPermissionSnapshots(),
+                onlineSessions = { listOf(PermissionRefreshSession(playerId, { true })) },
+                fetch = {
+                    FetchedPermissionSnapshot(snapshot()) {
+                        writes.incrementAndGet()
+                        if (closed.get()) cacheWritesAfterClose.incrementAndGet()
+                    }
+                },
+                runOnOwner = { publish ->
+                    publish()
+                    refresh.close()
+                    closed.set(true)
+                },
+                clock = clock,
+            )
+        refresh.run()
+        assertEquals(0, cacheWritesAfterClose.get())
+        assertEquals(
+            1,
+            writes.get(),
+            "An accepted active snapshot must have its fallback before shutdown",
+        )
     }
 
     private fun fail(): Nothing = throw AssertionError("fetchSnapshot should not be called")

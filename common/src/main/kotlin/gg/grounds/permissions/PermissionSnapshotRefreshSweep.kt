@@ -10,6 +10,7 @@ import java.util.concurrent.FutureTask
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import org.slf4j.LoggerFactory
 
 /** Captures the concrete connection. Both callbacks run on the platform's publication thread. */
 class PermissionRefreshSession(
@@ -19,9 +20,25 @@ class PermissionRefreshSession(
 )
 
 /**
- * A missing-player reply only invalidates the client's fallback, after the same ownership check.
+ * Prepared refresh result. The sweep commits an active policy and its fallback under the same
+ * ownership check. A missing-player reply only clears the fallback. Closing a discarded result
+ * releases its pending cache entry.
  */
-class FetchedPermissionSnapshot(val snapshot: PermissionSnapshot?, val accepted: () -> Unit = {})
+class FetchedPermissionSnapshot
+internal constructor(
+    val snapshot: PermissionSnapshot?,
+    internal val publishIfCurrent: (() -> Boolean) -> Boolean,
+    private val discard: () -> Unit,
+) : AutoCloseable {
+    constructor(
+        snapshot: PermissionSnapshot?,
+        accepted: () -> Unit = {},
+    ) : this(snapshot, { publish -> publish().also { if (it) accepted() } }, {})
+
+    val accepted: () -> Unit = { use { publishIfCurrent { true } } }
+
+    override fun close() = discard()
+}
 
 /** Run on an asynchronous scheduler. Only four workers drain one finite roster per sweep. */
 class PermissionSnapshotRefreshSweep(
@@ -100,26 +117,40 @@ class PermissionSnapshotRefreshSweep(
     }
 
     private fun refresh(session: PermissionRefreshSession, expected: PermissionSnapshot?) {
-        val result = fetch(session.playerId) ?: return
-        if (closed) return
-        val frozen = result.snapshot?.toImmutableSnapshot()
-        if (frozen != null && frozen.playerId != session.playerId) return
-        val publication = FutureTask {
-            val accepted =
-                synchronized(lifecycle) {
-                    when {
-                        closed || !session.isCurrent() -> false
-                        frozen == null -> snapshots.get(session.playerId) === expected
-                        !frozen.expiresAt.isAfter(clock.instant()) -> false
-                        else -> snapshots.replaceIfCurrent(expected, frozen)
+        fetch(session.playerId)?.use { result ->
+            if (closed) return
+            val frozen = result.snapshot?.toImmutableSnapshot()
+            if (frozen != null && frozen.playerId != session.playerId) return
+            val publication = FutureTask {
+                if (!session.isCurrent()) return@FutureTask
+                val accepted =
+                    synchronized(lifecycle) {
+                        !closed &&
+                            result.publishIfCurrent {
+                                when {
+                                    frozen == null -> snapshots.get(session.playerId) === expected
+                                    !frozen.expiresAt.isAfter(clock.instant()) -> false
+                                    else -> snapshots.replaceIfCurrent(expected, frozen)
+                                }
+                            }
+                    }
+                if (accepted && frozen != null && !closed) {
+                    try {
+                        session.onRefreshed()
+                    } catch (error: RuntimeException) {
+                        logger.error(
+                            "Permission refresh notification failed (playerId={}, exceptionType={})",
+                            session.playerId,
+                            error.javaClass.name,
+                            error,
+                        )
                     }
                 }
-            if (accepted && frozen != null) session.onRefreshed()
-            accepted
+            }
+            runOnOwner { publication.run() }
+            // A stalled owner holds this worker, bounding queued owner callbacks as well.
+            publication.get()
         }
-        runOnOwner { publication.run() }
-        // A stalled owner holds this worker, bounding queued owner callbacks as well.
-        if (publication.get()) result.accepted()
     }
 
     override fun close() {
@@ -128,6 +159,7 @@ class PermissionSnapshotRefreshSweep(
     }
 
     private companion object {
+        val logger = LoggerFactory.getLogger(PermissionSnapshotRefreshSweep::class.java)
         const val MAX_WORKERS = 4
     }
 }

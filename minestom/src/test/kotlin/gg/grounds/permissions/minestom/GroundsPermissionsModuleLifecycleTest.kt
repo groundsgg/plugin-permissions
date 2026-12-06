@@ -19,9 +19,15 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import net.minestom.server.MinecraftServer
+import net.minestom.server.entity.Player
 import net.minestom.server.event.Event
 import net.minestom.server.event.EventNode
+import net.minestom.server.network.ConnectionManager
+import net.minestom.server.network.ConnectionState
+import net.minestom.server.network.player.PlayerConnection
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertSame
@@ -32,6 +38,7 @@ import org.mockito.kotlin.any
 import org.mockito.kotlin.doReturn
 import org.mockito.kotlin.eq
 import org.mockito.kotlin.mock
+import org.mockito.kotlin.never
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
 
@@ -192,6 +199,35 @@ class GroundsPermissionsModuleLifecycleTest {
             release.countDown()
             fixture.module.stop()
         }
+    }
+
+    @Test
+    fun `real session adapter traverses roster once then checks exact playing connection by map lookup`() {
+        if (MinecraftServer.process() == null) MinecraftServer.init()
+        val manager = mock<ConnectionManager>()
+        val player = mock<Player>()
+        val connection = mock<PlayerConnection>()
+        val id = UUID.randomUUID()
+        whenever(manager.onlinePlayers).thenReturn(setOf(player))
+        whenever(player.uuid).thenReturn(id)
+        whenever(player.playerConnection).thenReturn(connection)
+        whenever(manager.getPlayer(connection)).thenReturn(player)
+        whenever(connection.isOnline).thenReturn(true)
+        whenever(connection.clientState).thenReturn(ConnectionState.PLAY)
+        whenever(connection.serverState).thenReturn(ConnectionState.PLAY)
+        val session = onlinePermissionSessions(manager).single()
+        assertTrue(session.isCurrent())
+        verify(manager).getPlayer(connection)
+        verify(manager, never()).getOnlinePlayerByUuid(id)
+        whenever(connection.clientState).thenReturn(ConnectionState.CONFIGURATION)
+        assertFalse(session.isCurrent())
+        whenever(connection.clientState).thenReturn(ConnectionState.PLAY)
+        whenever(connection.serverState).thenReturn(ConnectionState.CONFIGURATION)
+        assertFalse(session.isCurrent())
+        whenever(connection.serverState).thenReturn(ConnectionState.PLAY)
+        whenever(manager.getPlayer(connection)).thenReturn(null)
+        assertFalse(session.isCurrent())
+        verify(manager).onlinePlayers
     }
 
     private fun fixture(
