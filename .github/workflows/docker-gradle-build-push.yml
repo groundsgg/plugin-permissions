@@ -1,3 +1,4 @@
+---
 name: Docker Build
 
 # Publishes ghcr.io/groundsgg/plugin-permissions (edge on main, semver on tag).
@@ -5,7 +6,7 @@ name: Docker Build
 # plugin-velocity-jar Helm chart expects, so a Velocity release can pull the
 # plugin into the proxy.
 
-on:
+"on":
   push:
     branches:
       - main
@@ -21,5 +22,7 @@ permissions:
 jobs:
   reusable:
     uses: groundsgg/.github/.github/workflows/docker-gradle-build-push.yml@main
+    with:
+      pr-local-snapshot: true
     secrets:
       PACKAGES_TOKEN: ${{ secrets.PACKAGES_TOKEN }}
